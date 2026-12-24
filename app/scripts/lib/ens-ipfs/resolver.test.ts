@@ -1,5 +1,7 @@
+import { Interface } from '@ethersproject/abi';
 import { Contract } from '@ethersproject/contracts';
 import contentHash from '@ensdomains/content-hash';
+import resolverAbi from './contracts/resolver';
 import resolveEnsToIpfsContentId, { type EthProvider } from './resolver';
 
 jest.mock('@ethersproject/providers', () => ({
@@ -14,7 +16,7 @@ jest.mock('eth-ens-namehash', () => ({
   // eslint-disable-next-line @typescript-eslint/naming-convention
   __esModule: true,
   default: {
-    hash: jest.fn(() => '0xnamehash'),
+    hash: jest.fn(() => `0x${'ab'.repeat(32)}`),
   },
 }));
 
@@ -34,9 +36,11 @@ const mockContract = Contract as jest.MockedClass<typeof Contract>;
 const mockContentHash = contentHash as jest.Mocked<typeof contentHash>;
 const mockCidV0ToV1Base32 = jest.mocked(contentHash.helpers.cidV0ToV1Base32);
 
-const EMPTY_HEX =
-  '0x0000000000000000000000000000000000000000000000000000000000000000';
 const RESOLVER_ADDRESS = '0x1111111111111111111111111111111111111111';
+const UNIVERSAL_RESOLVER_ADDRESS = '0xeEeEEEeE14D718C2B47D9923Deab1335E144EeEe';
+const NAMEHASH = `0x${'ab'.repeat(32)}`;
+const CCIP_READ_OVERRIDES = { ccipReadEnabled: true };
+const resolverInterface = new Interface(resolverAbi);
 
 function createProvider(netVersion: string): EthProvider {
   return {
@@ -44,41 +48,58 @@ function createProvider(netVersion: string): EthProvider {
   } as unknown as EthProvider;
 }
 
-function mockRegistryAndResolver({
-  resolverAddress = RESOLVER_ADDRESS,
-  supportsInterface,
+function mockContracts({
+  requireResolver,
+  extended = false,
+  supportsInterface = async () => false,
   contenthash,
   content,
+  resolve,
 }: {
-  resolverAddress?: string;
-  supportsInterface: (interfaceId: string) => Promise<boolean>;
+  requireResolver?: jest.Mock;
+  extended?: boolean;
+  supportsInterface?: (interfaceId: string) => Promise<boolean>;
   contenthash?: jest.Mock;
   content?: jest.Mock;
+  resolve?: jest.Mock;
 }) {
-  const registryContract = {
-    resolver: jest.fn().mockResolvedValue(resolverAddress),
+  const universalResolverContract = {
+    requireResolver:
+      requireResolver ??
+      jest.fn().mockResolvedValue({ resolver: RESOLVER_ADDRESS, extended }),
   };
   const resolverContract = {
+    interface: resolverInterface,
     supportsInterface: jest.fn((interfaceId: string) =>
       supportsInterface(interfaceId),
     ),
     contenthash: contenthash ?? jest.fn().mockResolvedValue(undefined),
     content: content ?? jest.fn().mockResolvedValue(undefined),
   };
+  const extendedResolverContract = {
+    resolve: resolve ?? jest.fn().mockResolvedValue('0x'),
+  };
 
   let callCount = 0;
   mockContract.mockImplementation(() => {
     callCount += 1;
     if (callCount === 1) {
-      return registryContract as never;
+      return universalResolverContract as never;
     }
     if (callCount === 2) {
       return resolverContract as never;
     }
+    if (callCount === 3 && extended) {
+      return extendedResolverContract as never;
+    }
     throw new Error(`Unexpected Contract construction #${callCount}`);
   });
 
-  return { registryContract, resolverContract };
+  return {
+    universalResolverContract,
+    resolverContract,
+    extendedResolverContract,
+  };
 }
 
 describe('resolveEnsToIpfsContentId', () => {
@@ -90,21 +111,24 @@ describe('resolveEnsToIpfsContentId', () => {
     mockCidV0ToV1Base32.mockImplementation((cid: string) => `v1-${cid}`);
   });
 
-  it('throws when the chain has no known ENS registry', async () => {
+  it('throws when the chain has no known ENS Universal Resolver', async () => {
     await expect(
       resolveEnsToIpfsContentId({
         provider: createProvider('999'),
         name: 'vitalik.eth',
       }),
     ).rejects.toThrow(
-      'EnsIpfsResolver - no known ens-ipfs registry for chainId "999"',
+      'EnsIpfsResolver - no known ENS Universal Resolver for chainId "999"',
     );
   });
 
   it('throws when no resolver is registered for the name', async () => {
-    mockRegistryAndResolver({
-      resolverAddress: EMPTY_HEX,
-      supportsInterface: async () => false,
+    mockContracts({
+      requireResolver: jest.fn().mockRejectedValue(
+        Object.assign(new Error('call revert exception'), {
+          errorName: 'ResolverNotFound',
+        }),
+      ),
     });
 
     await expect(
@@ -117,9 +141,72 @@ describe('resolveEnsToIpfsContentId', () => {
     );
   });
 
+  it('rethrows other Universal Resolver errors', async () => {
+    mockContracts({
+      requireResolver: jest.fn().mockRejectedValue(new Error('network error')),
+    });
+
+    await expect(
+      resolveEnsToIpfsContentId({
+        provider: createProvider('1'),
+        name: 'vitalik.eth',
+      }),
+    ).rejects.toThrow('network error');
+  });
+
+  it('resolves contenthash through resolve() for ENSIP-10 resolvers', async () => {
+    const rawContentHash = '0xe301';
+    const { extendedResolverContract, resolverContract } = mockContracts({
+      extended: true,
+      resolve: jest
+        .fn()
+        .mockResolvedValue(
+          resolverInterface.encodeFunctionResult('contenthash', [
+            rawContentHash,
+          ]),
+        ),
+    });
+    mockContentHash.decode.mockReturnValue('QmOldCid');
+    mockContentHash.getCodec.mockReturnValue('ipfs-ns');
+
+    const result = await resolveEnsToIpfsContentId({
+      provider: createProvider('1'),
+      name: 'vitalik.eth',
+    });
+
+    expect(result).toStrictEqual({ type: 'ipfs-ns', hash: 'v1-QmOldCid' });
+    expect(mockContentHash.decode).toHaveBeenCalledWith(rawContentHash);
+    expect(extendedResolverContract.resolve).toHaveBeenCalledWith(
+      '0x07766974616c696b0365746800',
+      resolverInterface.encodeFunctionData('contenthash', [NAMEHASH]),
+      CCIP_READ_OVERRIDES,
+    );
+    expect(resolverContract.supportsInterface).not.toHaveBeenCalled();
+  });
+
+  it('throws when an ENSIP-10 resolver returns an empty contenthash', async () => {
+    mockContracts({
+      extended: true,
+      resolve: jest
+        .fn()
+        .mockResolvedValue(
+          resolverInterface.encodeFunctionResult('contenthash', ['0x']),
+        ),
+    });
+
+    await expect(
+      resolveEnsToIpfsContentId({
+        provider: createProvider('1'),
+        name: 'empty.eth',
+      }),
+    ).rejects.toThrow(
+      'EnsIpfsResolver - no content ID found for name "empty.eth"',
+    );
+  });
+
   it('resolves EIP-1577 ipfs contenthash and converts cid to v1 base32', async () => {
     const rawContentHash = '0xipfsraw';
-    mockRegistryAndResolver({
+    const { universalResolverContract, resolverContract } = mockContracts({
       supportsInterface: async (interfaceId) => interfaceId === '0xbc1c58d1',
       contenthash: jest.fn().mockResolvedValue(rawContentHash),
     });
@@ -133,10 +220,18 @@ describe('resolveEnsToIpfsContentId', () => {
 
     expect(result).toStrictEqual({ type: 'ipfs-ns', hash: 'v1-QmOldCid' });
     expect(mockCidV0ToV1Base32).toHaveBeenCalledWith('QmOldCid');
+    expect(mockContract.mock.calls[0][0]).toBe(UNIVERSAL_RESOLVER_ADDRESS);
+    expect(universalResolverContract.requireResolver).toHaveBeenCalledWith(
+      '0x07766974616c696b0365746800',
+    );
+    expect(resolverContract.contenthash).toHaveBeenCalledWith(
+      NAMEHASH,
+      CCIP_READ_OVERRIDES,
+    );
   });
 
   it('resolves EIP-1577 ipns contenthash with cid conversion', async () => {
-    mockRegistryAndResolver({
+    mockContracts({
       supportsInterface: async (interfaceId) => interfaceId === '0xbc1c58d1',
       contenthash: jest.fn().mockResolvedValue('0xipnsraw'),
     });
@@ -144,7 +239,7 @@ describe('resolveEnsToIpfsContentId', () => {
     mockContentHash.getCodec.mockReturnValue('ipns-ns');
 
     const result = await resolveEnsToIpfsContentId({
-      provider: createProvider('5'),
+      provider: createProvider('11155111'),
       name: 'docs.eth',
     });
 
@@ -152,7 +247,7 @@ describe('resolveEnsToIpfsContentId', () => {
   });
 
   it('resolves EIP-1577 contenthash without cid conversion for other codecs', async () => {
-    mockRegistryAndResolver({
+    mockContracts({
       supportsInterface: async (interfaceId) => interfaceId === '0xbc1c58d1',
       contenthash: jest.fn().mockResolvedValue('0xother'),
     });
@@ -169,7 +264,7 @@ describe('resolveEnsToIpfsContentId', () => {
   });
 
   it('resolves legacy swarm content()', async () => {
-    mockRegistryAndResolver({
+    mockContracts({
       supportsInterface: async (interfaceId) => interfaceId === '0xd8389dc5',
       content: jest
         .fn()
@@ -190,7 +285,7 @@ describe('resolveEnsToIpfsContentId', () => {
   });
 
   it('throws when legacy content() is empty', async () => {
-    mockRegistryAndResolver({
+    mockContracts({
       supportsInterface: async (interfaceId) => interfaceId === '0xd8389dc5',
       content: jest.fn().mockResolvedValue('0x'),
     });
@@ -206,7 +301,7 @@ describe('resolveEnsToIpfsContentId', () => {
   });
 
   it('throws when the resolver supports neither contenthash nor content', async () => {
-    mockRegistryAndResolver({
+    mockContracts({
       supportsInterface: async () => false,
     });
 
