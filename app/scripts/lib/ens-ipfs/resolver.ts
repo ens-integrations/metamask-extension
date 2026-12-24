@@ -2,8 +2,13 @@ import namehash from 'eth-ens-namehash';
 import contentHash from '@ensdomains/content-hash';
 import { Web3Provider } from '@ethersproject/providers';
 import { Contract } from '@ethersproject/contracts';
+import {
+  bytesToHex,
+  concatBytes,
+  stringToBytes,
+  type Hex,
+} from '@metamask/byte-utils';
 import type { NetworkController } from '@metamask/network-controller';
-import { dnsEncode } from 'ethers/lib/utils';
 import extendedResolverAbi from './contracts/extended-resolver';
 import resolverAbi from './contracts/resolver';
 import universalResolverAbi from './contracts/universal-resolver';
@@ -33,7 +38,8 @@ export default async function resolveEnsToIpfsContentId(
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
 ): Promise<any> {
   const hash = namehash.hash(name);
-  const dnsEncodedName = dnsEncode(name);
+  // Address bar hostnames are punycode, so encode the same Unicode name as `hash`
+  const dnsEncodedName = dnsEncode(namehash.normalize(name));
 
   // lookup Universal Resolver
   const chainId = Number.parseInt(
@@ -104,6 +110,22 @@ export default async function resolveEnsToIpfsContentId(
   }
   throw new Error(
     `EnsIpfsResolver - the resolver for name "${name}" is not standard, it should either supports contenthash() or content()`,
+  );
+}
+
+/**
+ * DNS-encodes a normalized name
+ *
+ * @param name - the normalized name
+ * @returns the DNS-encoded name
+ */
+function dnsEncode(name: string): Hex {
+  const labels = name.split('.').map(stringToBytes);
+  return bytesToHex(
+    concatBytes([
+      ...labels.flatMap((label) => [Uint8Array.of(label.length), label]),
+      Uint8Array.of(0),
+    ]),
   );
 }
 

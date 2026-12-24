@@ -17,6 +17,7 @@ jest.mock('eth-ens-namehash', () => ({
   __esModule: true,
   default: {
     hash: jest.fn(() => `0x${'ab'.repeat(32)}`),
+    normalize: jest.requireActual('eth-ens-namehash').normalize,
   },
 }));
 
@@ -227,6 +228,25 @@ describe('resolveEnsToIpfsContentId', () => {
     expect(resolverContract.contenthash).toHaveBeenCalledWith(
       NAMEHASH,
       CCIP_READ_OVERRIDES,
+    );
+  });
+
+  it('looks up punycode hostnames by their Unicode name', async () => {
+    const { universalResolverContract } = mockContracts({
+      supportsInterface: async (interfaceId) => interfaceId === '0xbc1c58d1',
+      contenthash: jest.fn().mockResolvedValue('0xipfsraw'),
+    });
+    mockContentHash.decode.mockReturnValue('QmOldCid');
+    mockContentHash.getCodec.mockReturnValue('ipfs-ns');
+
+    await resolveEnsToIpfsContentId({
+      provider: createProvider('1'),
+      name: 'xn--zrich-kva.eth',
+    });
+
+    // "zürich" is 7 bytes in UTF-8
+    expect(universalResolverContract.requireResolver).toHaveBeenCalledWith(
+      '0x077ac3bc726963680365746800',
     );
   });
 
